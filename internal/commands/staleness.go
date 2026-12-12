@@ -47,10 +47,28 @@ func isNoiseFile(name string) bool {
 	return lower == ".ds_store"
 }
 
+// inferServerLocation extracts the explicit timezone offset emitted on replica
+// timestamps (e.g. "+05:30" on `2026-12-12T16:46:32+05:30`). The volume file
+// listing endpoint omits the timezone suffix (`2026-12-12T16:44:22`) while
+// formatting wall-clock times in the same server timezone; parsing those naive
+// mtimes as UTC made fresh replicas appear stale for +offset hours.
+func inferServerLocation(replicas []api.ServerlessReplica) *time.Location {
+	for _, r := range replicas {
+		for _, raw := range []string{r.CreatedAt, r.UpdatedAt} {
+			if t, ok := output.ParseTimestamp(raw); ok {
+				if _, offset := t.Zone(); offset != 0 {
+					return t.Location()
+				}
+			}
+		}
+	}
+	return time.UTC
+}
+
 // newestVolumeFile walks a volume up to maxDepth directory levels and returns
 // the most recently modified non-noise file and its mtime. The walk is bounded
 // so this stays cheap for the common case (code in the root or a subdirectory).
-func newestVolumeFile(client *api.Client, volumeUUID, dir string, maxDepth int) (newestPath string, newest time.Time, err error) {
+func newestVolumeFile(client *api.Client, volumeUUID, dir string, maxDepth int, naiveLoc *time.Location) (newestPath string, newest time.Time, err error) {
 	resp, err := client.ListVolumeFiles(volumeUUID, dir)
 	if err != nil {
 		return "", time.Time{}, err
@@ -58,7 +76,7 @@ func newestVolumeFile(client *api.Client, volumeUUID, dir string, maxDepth int) 
 	for _, item := range resp.Items {
 		if item.IsDirectory {
 			if maxDepth > 0 && !noiseDirNames[strings.ToLower(item.Name)] {
-				childPath, childTime, cerr := newestVolumeFile(client, volumeUUID, item.Path, maxDepth-1)
+				childPath, childTime, cerr := newestVolumeFile(client, volumeUUID, item.Path, maxDepth-1, naiveLoc)
 				if cerr == nil && childTime.After(newest) {
 					newest, newestPath = childTime, childPath
 				}
@@ -68,7 +86,7 @@ func newestVolumeFile(client *api.Client, volumeUUID, dir string, maxDepth int) 
 		if isNoiseFile(item.Name) {
 			continue
 		}
-		if t, ok := output.ParseTimestamp(item.Modified); ok && t.After(newest) {
+		if t, ok := output.ParseTimestampInLocation(item.Modified, naiveLoc); ok && t.After(newest) {
 			newest, newestPath = t, item.Path
 		}
 	}
@@ -83,10 +101,15 @@ func computeReplicaStaleness(client *api.Client, volumeUUID, codePath string, re
 	if volumeUUID == "" {
 		return nil, fmt.Errorf("endpoint has no network volume to compare against")
 	}
-	newestFile, newest, err := newestVolumeFile(client, volumeUUID, strings.Trim(codePath, "/"), maxDepth)
+	naiveLoc := inferServerLocation(replicas)
+	newestFile, newest, err := newestVolumeFile(client, volumeUUID, strings.Trim(codePath, "/"), maxDepth, naiveLoc)
 	if err != nil {
 		return nil, err
 	}
+	return evaluateReplicaStaleness(replicas, newestFile, newest), nil
+}
+
+func evaluateReplicaStaleness(replicas []api.ServerlessReplica, newestFile string, newest time.Time) map[string]*staleResult {
 	out := make(map[string]*staleResult, len(replicas))
 	for _, r := range replicas {
 		res := &staleResult{Checked: true, NewestFile: newestFile, NewestTime: newest}
@@ -99,7 +122,7 @@ func computeReplicaStaleness(client *api.Client, volumeUUID, codePath string, re
 		}
 		out[r.UUID] = res
 	}
-	return out, nil
+	return out
 }
 
 // shortVolumePath trims a long volume path to its last two segments for display.

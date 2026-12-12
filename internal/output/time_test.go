@@ -28,6 +28,25 @@ func TestParseTimestamp_SecondsEpochAndISO(t *testing.T) {
 	}
 }
 
+func TestParseTimestampInLocation_NaiveAndExplicit(t *testing.T) {
+	ist := time.FixedZone("IST", 5*3600+30*60)
+
+	// Offset-less volume modified timestamp uses naiveLoc (+05:30 -> 11:14:22Z).
+	naive, ok := ParseTimestampInLocation("2026-12-12T16:44:22", ist)
+	if !ok {
+		t.Fatal("failed to parse naive timestamp")
+	}
+	if naive.UTC().Format(time.RFC3339) != "2026-12-12T11:14:22Z" {
+		t.Fatalf("got %s, want 2026-12-12T11:14:22Z", naive.UTC().Format(time.RFC3339))
+	}
+
+	// Explicit Z offset always overrides naiveLoc.
+	explicit, ok := ParseTimestampInLocation("2026-12-12T11:14:22Z", ist)
+	if !ok || explicit.UTC().Format(time.RFC3339) != "2026-12-12T11:14:22Z" {
+		t.Fatalf("explicit Z overridden: ok=%v got=%s", ok, explicit.UTC().Format(time.RFC3339))
+	}
+}
+
 func TestParseFlexibleDuration(t *testing.T) {
 	cases := map[string]time.Duration{
 		"10m":  10 * time.Minute,
