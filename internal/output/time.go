@@ -39,22 +39,32 @@ func TimezoneLabel() string {
 }
 
 // parseTimestamp parses the timestamp shapes the API emits: ISO8601 with an
-// offset, a few looser forms, or a raw Unix timestamp. It returns ok=false for
-// empty or unparseable input.
-func parseTimestamp(value string) (time.Time, bool) {
+// offset, a few looser forms, or a raw Unix timestamp. Offset-less timestamps
+// are interpreted in naiveLoc (UTC when nil). It returns ok=false for empty or
+// unparseable input.
+func parseTimestamp(value string, naiveLoc *time.Location) (time.Time, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return time.Time{}, false
+	}
+	if naiveLoc == nil {
+		naiveLoc = time.UTC
 	}
 	for _, layout := range []string{
 		time.RFC3339Nano,
 		time.RFC3339,
 		"2006-01-02T15:04:05Z07:00",
+	} {
+		if t, err := time.Parse(layout, value); err == nil {
+			return t, true
+		}
+	}
+	for _, layout := range []string{
 		"2006-01-02T15:04:05",
 		"2006-01-02 15:04:05",
 		"2006-01-02",
 	} {
-		if t, err := time.Parse(layout, value); err == nil {
+		if t, err := time.ParseInLocation(layout, value, naiveLoc); err == nil {
 			return t, true
 		}
 	}
@@ -73,7 +83,7 @@ func parseTimestamp(value string) (time.Time, bool) {
 // "YYYY-MM-DD HH:MM" width. Empty values render as "-"; values we cannot parse
 // are returned unchanged so no information is silently lost.
 func FormatTime(value string) string {
-	t, ok := parseTimestamp(value)
+	t, ok := parseTimestamp(value, time.UTC)
 	if !ok {
 		if strings.TrimSpace(value) == "" {
 			return "-"
@@ -86,7 +96,7 @@ func FormatTime(value string) string {
 // FormatTimeFull is like FormatTime but includes seconds and a timezone label,
 // for detail views where precision matters.
 func FormatTimeFull(value string) string {
-	t, ok := parseTimestamp(value)
+	t, ok := parseTimestamp(value, time.UTC)
 	if !ok {
 		if strings.TrimSpace(value) == "" {
 			return "-"
@@ -99,7 +109,7 @@ func FormatTimeFull(value string) string {
 // Age renders a compact human duration since the given timestamp (e.g. "2d3h",
 // "45m", "12s"). Empty/unparseable values render as "-".
 func Age(value string) string {
-	t, ok := parseTimestamp(value)
+	t, ok := parseTimestamp(value, time.UTC)
 	if !ok {
 		return "-"
 	}
@@ -117,7 +127,14 @@ func AgeTime(t time.Time) string {
 // ParseTimestamp exposes timestamp parsing to callers that need the time.Time
 // (e.g. staleness comparisons). ok=false for empty/unparseable input.
 func ParseTimestamp(value string) (time.Time, bool) {
-	return parseTimestamp(value)
+	return parseTimestamp(value, time.UTC)
+}
+
+// ParseTimestampInLocation parses value like ParseTimestamp, interpreting
+// offset-less timestamps (e.g. volume file mtimes emitted without a Z/+HH:MM
+// suffix) in naiveLoc rather than assuming UTC. Explicit offsets always win.
+func ParseTimestampInLocation(value string, naiveLoc *time.Location) (time.Time, bool) {
+	return parseTimestamp(value, naiveLoc)
 }
 
 // HumanDuration compacts a duration to at most two units.
@@ -167,7 +184,7 @@ func ParseSince(value string) (string, error) {
 	if d, err := ParseFlexibleDuration(value); err == nil {
 		return strconv.FormatInt(time.Now().Add(-d).Unix(), 10), nil
 	}
-	if t, ok := parseTimestamp(value); ok {
+	if t, ok := parseTimestamp(value, time.UTC); ok {
 		return strconv.FormatInt(t.Unix(), 10), nil
 	}
 	return "", fmt.Errorf("invalid time value %q (use 10m, 1h, 2d, a Unix timestamp, or an ISO time)", value)
