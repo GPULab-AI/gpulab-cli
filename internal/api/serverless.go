@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -9,17 +10,21 @@ import (
 )
 
 type ServerlessService struct {
-	ID           int    `json:"id"`
-	UUID         string `json:"uuid"`
-	Name         string `json:"name"`
-	EndpointKey  string `json:"endpoint_key"`
-	EndpointURL  string `json:"endpoint_url"`
-	IsEnabled    bool   `json:"is_enabled"`
-	TemplateID   int    `json:"template_id"`
-	TemplateUUID string `json:"template_uuid"`
-	TemplateName string `json:"template_name"`
-	GPUTypeID    int    `json:"gpu_type_id"`
-	GPUTypeName  string `json:"gpu_type_name"`
+	ID   int    `json:"id"`
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
+	// ConfigVersion changes on every settings edit. Send it as If-Match on
+	// PATCH so a concurrent edit is refused instead of overwritten. Older
+	// backends do not send it and do not support PATCH.
+	ConfigVersion string `json:"config_version,omitempty"`
+	EndpointKey   string `json:"endpoint_key"`
+	EndpointURL   string `json:"endpoint_url"`
+	IsEnabled     bool   `json:"is_enabled"`
+	TemplateID    int    `json:"template_id"`
+	TemplateUUID  string `json:"template_uuid"`
+	TemplateName  string `json:"template_name"`
+	GPUTypeID     int    `json:"gpu_type_id"`
+	GPUTypeName   string `json:"gpu_type_name"`
 	// GPUTypes is the ordered list (preferred first). Older backends do not
 	// send it; use ServiceGPUTypeIDs() to read the list either way.
 	GPUTypes                   []ServerlessServiceGPUType `json:"gpu_types,omitempty"`
@@ -374,6 +379,31 @@ func (c *Client) UpdateServerlessService(identifier string, req *ServerlessServi
 		return nil, fmt.Errorf("failed to parse serverless update response: %w", err)
 	}
 	return &resp, nil
+}
+
+// PatchServerlessService changes only the fields in changes. When
+// expectedVersion is set and the endpoint changed since it was read, the
+// backend answers 409 and nothing changes.
+func (c *Client) PatchServerlessService(identifier string, changes map[string]interface{}, expectedVersion string) (*ServerlessWriteResponse, error) {
+	var headers map[string]string
+	if expectedVersion != "" {
+		headers = map[string]string{"If-Match": `"` + expectedVersion + `"`}
+	}
+	data, err := c.Patch("/v1/serverless/"+url.PathEscape(identifier), changes, headers)
+	if err != nil {
+		return nil, err
+	}
+	var resp ServerlessWriteResponse
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse serverless update response: %w", err)
+	}
+	return &resp, nil
+}
+
+// IsConflict reports a 409 from the API.
+func IsConflict(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == 409
 }
 
 func (c *Client) DeleteServerlessService(identifier string) error {

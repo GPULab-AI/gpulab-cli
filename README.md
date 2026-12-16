@@ -171,6 +171,12 @@ gpulab serverless update llama-api --max-replicas 4 --autoscaling-template pendi
 gpulab serverless delete llama-api --force
 ```
 
+`serverless update` sends only the flags you pass (HTTP PATCH). Fields you do
+not pass keep their stored value. If someone else edits the endpoint between
+the read and the write, the update is refused and nothing changes; run it
+again, or pass `--force` to apply your flags anyway. `--template` and
+`--region` still use a full update.
+
 ### Multiple GPU types (fallbacks)
 
 An endpoint can list up to 5 GPU types in preference order. A new replica goes
@@ -352,7 +358,11 @@ Passwords/tokens are write-only — they are never returned by `credentials list
 | `gpulab auth login` | Authenticate with API key |
 | `gpulab auth whoami` | Show current user |
 | `gpulab ls` | List all containers |
+| `gpulab ls --status running --owner me` | Filter by status, template, or owner |
+| `gpulab ls --idle 7d` | Containers whose GPUs were not busy for 7 days |
 | `gpulab inspect <uuid>` | Show container details |
+| `gpulab rename <uuid> <name>` | Rename a container (no redeploy) |
+| `gpulab usage <uuid> --days 7` | Hourly GPU utilization history |
 | `gpulab deploy` | Deploy a new container |
 | `gpulab stop <uuid>` | Stop a container |
 | `gpulab start <uuid>` | Start a stopped container |

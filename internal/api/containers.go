@@ -27,12 +27,69 @@ type Container struct {
 	GPUs                 []GPU       `json:"gpus"`
 	CreatedAt            string      `json:"created_at"`
 	UpdatedAt            string      `json:"updated_at"`
+	// Fields below come from newer backends; older ones leave them empty.
+	Host                 string      `json:"host,omitempty"`
+	Owner                string      `json:"owner,omitempty"`
+	Template             interface{} `json:"template"`
+	GPULastActiveAt      string      `json:"gpu_last_active_at,omitempty"`
+	GPUUsageTrackedSince string      `json:"gpu_usage_tracked_since,omitempty"`
+	GPULastSampledAt     string      `json:"gpu_last_sampled_at,omitempty"`
+}
+
+// TemplateName returns the template name from a list or detail payload.
+func (c Container) TemplateName() string {
+	if m, ok := c.Template.(map[string]interface{}); ok {
+		if name, ok := m["name"].(string); ok {
+			return name
+		}
+	}
+	return ""
+}
+
+// ContainerListFilter narrows ListContainersFiltered. Empty fields are not sent.
+type ContainerListFilter struct {
+	Status   string
+	Template string
+	Owner    string
+	Idle     string
+}
+
+// ContainerUsage is GET /v1/containers/{uuid}/usage.
+type ContainerUsage struct {
+	UUID                   string `json:"uuid"`
+	Name                   string `json:"name"`
+	Status                 string `json:"status"`
+	GPUCount               *int   `json:"gpu_count"`
+	Days                   int    `json:"days"`
+	ActiveThresholdPercent int    `json:"active_threshold_percent"`
+	GPUUsageTrackedSince   string `json:"gpu_usage_tracked_since"`
+	GPULastActiveAt        string `json:"gpu_last_active_at"`
+	GPULastSampledAt       string `json:"gpu_last_sampled_at"`
+	Summary                struct {
+		Samples        int      `json:"samples"`
+		ActiveSamples  int      `json:"active_samples"`
+		ActivePercent  *float64 `json:"active_percent"`
+		AvgUtilPercent *float64 `json:"avg_util_percent"`
+		MaxUtilPercent *int     `json:"max_util_percent"`
+		MaxMemUsedMB   *int     `json:"max_mem_used_mb"`
+	} `json:"summary"`
+	Hours []ContainerUsageHour `json:"hours"`
+}
+
+type ContainerUsageHour struct {
+	HourStart      string  `json:"hour_start"`
+	Samples        int     `json:"samples"`
+	ActiveSamples  int     `json:"active_samples"`
+	AvgUtilPercent float64 `json:"avg_util_percent"`
+	MaxUtilPercent int     `json:"max_util_percent"`
+	MaxMemUsedMB   int     `json:"max_mem_used_mb"`
 }
 
 type GPU struct {
 	GPUUuid     string      `json:"gpu_uuid"`
 	GPUIndex    string      `json:"gpu_index"`
 	GPUStatus   string      `json:"gpu_status"`
+	Utilization *int        `json:"gpu_utilization,omitempty"`
 	Temperature *string     `json:"gpu_temperature"`
 	MemoryUsed  json.Number `json:"memory_used"`
 	TotalMemory json.Number `json:"total_memory"`
@@ -41,7 +98,6 @@ type GPU struct {
 
 type ContainerDetail struct {
 	Container
-	Template      interface{} `json:"template"`
 	NetworkVolume interface{} `json:"network_volume"`
 	GpuType       interface{} `json:"gpu_type"`
 	Logs          *string     `json:"logs,omitempty"`
@@ -100,7 +156,28 @@ type TerminalInfo struct {
 }
 
 func (c *Client) ListContainers() ([]Container, error) {
-	data, err := c.Get("/v1/containers")
+	return c.ListContainersFiltered(ContainerListFilter{})
+}
+
+// ListContainersFiltered lists containers with server-side filters.
+func (c *Client) ListContainersFiltered(filter ContainerListFilter) ([]Container, error) {
+	query := url.Values{}
+	for key, value := range map[string]string{
+		"status":   filter.Status,
+		"template": filter.Template,
+		"owner":    filter.Owner,
+		"idle":     filter.Idle,
+	} {
+		if value != "" {
+			query.Set(key, value)
+		}
+	}
+	path := "/v1/containers"
+	if encoded := query.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+
+	data, err := c.Get(path)
 	if err != nil {
 		return nil, err
 	}
@@ -293,4 +370,32 @@ func (c *Client) ResolveContainerUUID(partial string) (string, error) {
 		}
 		return "", fmt.Errorf("%s", msg)
 	}
+}
+
+// RenameContainer sets the container's display name. Nothing is redeployed.
+func (c *Client) RenameContainer(uuid, name string) (*ContainerDetail, error) {
+	data, err := c.Patch("/v1/containers/"+url.PathEscape(uuid), map[string]string{"name": name}, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var container ContainerDetail
+	if err := json.Unmarshal(data, &container); err != nil {
+		return nil, fmt.Errorf("failed to parse container: %w", err)
+	}
+	return &container, nil
+}
+
+// GetContainerUsage returns hourly GPU usage for the last `days` days.
+func (c *Client) GetContainerUsage(uuid string, days int) (*ContainerUsage, error) {
+	data, err := c.Get(fmt.Sprintf("/v1/containers/%s/usage?days=%d", url.PathEscape(uuid), days))
+	if err != nil {
+		return nil, err
+	}
+
+	var usage ContainerUsage
+	if err := json.Unmarshal(data, &usage); err != nil {
+		return nil, fmt.Errorf("failed to parse container usage: %w", err)
+	}
+	return &usage, nil
 }
