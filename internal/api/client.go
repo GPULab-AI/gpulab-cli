@@ -43,6 +43,10 @@ func (e *APIError) Error() string {
 }
 
 func (c *Client) do(method, path string, body interface{}) ([]byte, error) {
+	return c.doWithHeaders(method, path, body, nil)
+}
+
+func (c *Client) doWithHeaders(method, path string, body interface{}, headers map[string]string) ([]byte, error) {
 	url := c.BaseURL + path
 
 	var reqBody io.Reader
@@ -63,6 +67,9 @@ func (c *Client) do(method, path string, body interface{}) ([]byte, error) {
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
 	}
 
 	if c.Debug {
@@ -219,6 +226,11 @@ func (c *Client) Post(path string, body interface{}) ([]byte, error) {
 
 func (c *Client) Put(path string, body interface{}) ([]byte, error) {
 	return c.do("PUT", path, body)
+}
+
+// Patch sends a partial update. headers may carry If-Match.
+func (c *Client) Patch(path string, body interface{}, headers map[string]string) ([]byte, error) {
+	return c.doWithHeaders("PATCH", path, body, headers)
 }
 
 func (c *Client) Delete(path string) ([]byte, error) {

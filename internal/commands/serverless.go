@@ -109,6 +109,7 @@ func init() {
 
 	addServerlessWriteFlags(serverlessCreateCmd, true)
 	addServerlessWriteFlags(serverlessUpdateCmd, false)
+	serverlessUpdateCmd.Flags().BoolVar(&serverlessForceUpdate, "force", false, "Apply the change even if someone else edited the endpoint since it was read")
 
 	serverlessListCmd.Flags().StringVar(&serverlessListVolume, "volume", "", "Only show endpoints using this network volume (UUID, name, or ID)")
 	serverlessListCmd.Flags().BoolVar(&serverlessListWithPolicy, "with-policy", false, "Load each endpoint's autoscaling policy, which the list API does not return")
@@ -381,7 +382,25 @@ var serverlessUpdateCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		resp, err := client.UpdateServerlessService(identifier, req)
+		changes, patchable := serverlessPatchFromFlags(cmd, req)
+		if len(changes) == 0 && patchable {
+			return fmt.Errorf("nothing to update: pass at least one flag, e.g. --name or --min-replicas")
+		}
+
+		var resp *api.ServerlessWriteResponse
+		if patchable && detail.Data.ConfigVersion != "" {
+			expected := detail.Data.ConfigVersion
+			if serverlessForceUpdate {
+				expected = ""
+			}
+			resp, err = client.PatchServerlessService(identifier, changes, expected)
+			if api.IsConflict(err) {
+				return fmt.Errorf("endpoint %s changed after this command read it (someone else edited it). Nothing was changed. Run the command again, or pass --force to apply your flags anyway", args[0])
+			}
+		} else {
+			// Older backends have no PATCH; --template and --region need PUT.
+			resp, err = client.UpdateServerlessService(identifier, req)
+		}
 		if err != nil {
 			return err
 		}
@@ -890,6 +909,75 @@ var serverlessInvokeCmd = &cobra.Command{
 		}
 		return nil
 	},
+}
+
+var serverlessForceUpdate bool
+
+// serverlessPatchFromFlags maps the flags the user passed to the fields of a
+// PATCH body, taking resolved values (ids, env maps, policy) from req. Only
+// changed flags are sent, so fields nobody touched keep their stored value
+// even if another edit lands in between. patchable is false when a flag needs
+// the full PUT (--template, --region).
+func serverlessPatchFromFlags(cmd *cobra.Command, req *api.ServerlessServiceRequest) (changes map[string]interface{}, patchable bool) {
+	changed := cmd.Flags().Changed
+	if changed("template") || changed("region") {
+		return nil, false
+	}
+
+	changes = map[string]interface{}{}
+	set := func(flag, field string, value interface{}) {
+		if changed(flag) {
+			changes[field] = value
+		}
+	}
+
+	set("name", "name", req.Name)
+	set("gpu-count", "gpu_count", req.GPUCount)
+	set("memory", "memory", req.Memory)
+	set("port", "endpoint_port", req.EndpointPort)
+	set("health-path", "health_check_path", req.HealthCheckPath)
+	set("min-replicas", "min_replicas", req.MinReplicas)
+	set("max-replicas", "max_replicas", req.MaxReplicas)
+	set("concurrency", "max_concurrent_requests", req.MaxConcurrentRequests)
+	set("overflow", "allow_overflow_requests", req.AllowOverflowRequests)
+	set("autoscaling", "autoscaling_enabled", req.AutoscalingEnabled)
+	set("idle-timeout", "idle_timeout_seconds", req.IdleTimeoutSeconds)
+	set("cold-start-timeout", "cold_start_timeout_seconds", req.ColdStartTimeoutSeconds)
+	set("request-timeout", "request_timeout_seconds", req.RequestTimeoutSeconds)
+	set("pull-policy", "image_pull_policy", req.ImagePullPolicy)
+	set("cuda", "cuda_version", req.CUDAVersion)
+	set("command", "command", req.Command)
+	set("notes", "notes", req.Notes)
+
+	if changed("enable") || changed("disable") {
+		changes["is_enabled"] = req.IsEnabled
+	}
+	if changed("volume") {
+		if req.NetworkVolumeID != nil {
+			changes["network_volume_id"] = *req.NetworkVolumeID
+		} else {
+			changes["network_volume_id"] = nil
+		}
+	}
+	if changed("gpu-type") || changed("add-gpu-type") || changed("remove-gpu-type") {
+		changes["gpu_type_ids"] = req.GPUTypeIDs
+	}
+	if changed("env") || changed("env-file") {
+		if req.EnvironmentVariables == nil {
+			changes["environment_variables"] = map[string]string{}
+		} else {
+			changes["environment_variables"] = req.EnvironmentVariables
+		}
+	}
+	if changed("policy") || changed("policy-file") || changed("metrics-json") ||
+		changed("metrics-file") || changed("autoscaling-template") {
+		changes["autoscaling_template_key"] = req.AutoscalingTemplateKey
+		changes["autoscaling_policy_code"] = req.AutoscalingPolicyCode
+		changes["autoscaling_metrics_config"] = req.AutoscalingMetricsConfig
+		changes["autoscaling_enabled"] = req.AutoscalingEnabled
+	}
+
+	return changes, true
 }
 
 func buildServerlessRequest(cmd *cobra.Command, client *api.Client, existing *api.ServerlessService) (*api.ServerlessServiceRequest, error) {

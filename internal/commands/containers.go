@@ -3,13 +3,20 @@ package commands
 import (
 	"fmt"
 	"strings"
+	"time"
 
+	"github.com/GPULab-AI/gpulab-cli/internal/api"
 	"github.com/GPULab-AI/gpulab-cli/internal/output"
 	"github.com/spf13/cobra"
 )
 
 func init() {
+	lsCmd.Flags().StringVar(&lsStatus, "status", "", "Only these statuses (comma-separated), e.g. running,healthy")
+	lsCmd.Flags().StringVar(&lsTemplate, "template", "", "Only containers from this template (id, UUID, or exact name)")
+	lsCmd.Flags().StringVar(&lsOwner, "owner", "", "Only containers created by this user (me, email, or user id)")
+	lsCmd.Flags().StringVar(&lsIdle, "idle", "", "Only containers whose GPUs were idle for this long (e.g. 7d, 24h)")
 	rootCmd.AddCommand(lsCmd)
+	rootCmd.AddCommand(renameCmd)
 	rootCmd.AddCommand(inspectCmd)
 	rootCmd.AddCommand(stopCmd)
 	rootCmd.AddCommand(startCmd)
@@ -22,13 +29,49 @@ func init() {
 
 var forceDelete bool
 
+var (
+	lsStatus   string
+	lsTemplate string
+	lsOwner    string
+	lsIdle     string
+)
+
 var lsCmd = &cobra.Command{
 	Use:     "ls",
 	Aliases: []string{"list", "ps"},
 	Short:   "List all containers",
+	Long: `List containers in the current workspace.
+
+Filters run on the server:
+  --status running,healthy   one or more statuses
+  --template NAME            template id, UUID, or exact name
+  --owner me|EMAIL|ID        who created the container
+  --idle 7d                  containers with GPUs that were not busy for the
+                             whole period (GPU utilization sampled every 1-2
+                             minutes). A container without samples for most of
+                             the period, or none in the last 30 minutes, counts
+                             as "not measured" and is never listed as idle.
+
+LAST ACTIVE is the last time one of the container's GPUs was busy:
+"never" means tracked but never busy, "-" means not tracked yet.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client := requireAuth()
-		containers, err := client.ListContainers()
+
+		idle := ""
+		if lsIdle != "" {
+			normalized, err := normalizeIdleWindow(lsIdle)
+			if err != nil {
+				return err
+			}
+			idle = normalized
+		}
+
+		containers, err := client.ListContainersFiltered(api.ContainerListFilter{
+			Status:   strings.ToLower(strings.TrimSpace(lsStatus)),
+			Template: strings.TrimSpace(lsTemplate),
+			Owner:    strings.TrimSpace(lsOwner),
+			Idle:     idle,
+		})
 		if err != nil {
 			return err
 		}
@@ -49,7 +92,7 @@ var lsCmd = &cobra.Command{
 				fmt.Println("No containers found.")
 				return nil
 			}
-			headers := []string{"UUID", "NAME", "STATUS", "TYPE", "GPUS", "CREATED"}
+			headers := []string{"UUID", "NAME", "STATUS", "TYPE", "GPUS", "HOST", "GPU UUIDS", "LAST ACTIVE", "CREATED"}
 			rows := make([][]string, len(containers))
 			for i, c := range containers {
 				gpuInfo := "-"
@@ -78,11 +121,108 @@ var lsCmd = &cobra.Command{
 					output.StatusColor(c.Status),
 					c.Type,
 					gpuInfo,
+					dashIfEmpty(c.Host),
+					shortGPUUUIDs(c.GPUs),
+					lastActiveLabel(c),
 					created,
 				}
 			}
 			output.PrintTable(headers, rows)
 		}
+		return nil
+	},
+}
+
+// normalizeIdleWindow turns "7d", "1d12h", "36h" or "90m" into the single-unit
+// form the API accepts (Nd, Nh or Nm).
+func normalizeIdleWindow(value string) (string, error) {
+	d, err := output.ParseFlexibleDuration(value)
+	if err != nil || d <= 0 {
+		return "", fmt.Errorf("invalid --idle %q (use a duration such as 30m, 24h or 7d)", value)
+	}
+	if d < 10*time.Minute || d > 35*24*time.Hour {
+		return "", fmt.Errorf("--idle must be between 10m and 35d")
+	}
+	switch {
+	case d%(24*time.Hour) == 0:
+		return fmt.Sprintf("%dd", int(d/(24*time.Hour))), nil
+	case d%time.Hour == 0:
+		return fmt.Sprintf("%dh", int(d/time.Hour)), nil
+	case d <= 9999*time.Minute:
+		return fmt.Sprintf("%dm", int(d.Round(time.Minute)/time.Minute)), nil
+	default:
+		// The API accepts at most 4 digits; past ~6.9 days, round to hours.
+		return fmt.Sprintf("%dh", int(d.Round(time.Hour)/time.Hour)), nil
+	}
+}
+
+func shortGPUUUIDs(gpus []api.GPU) string {
+	if len(gpus) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(gpus))
+	for _, gpu := range gpus {
+		id := strings.TrimPrefix(gpu.GPUUuid, "GPU-")
+		if len(id) > 8 {
+			id = id[:8]
+		}
+		parts = append(parts, id)
+	}
+	return strings.Join(parts, ",")
+}
+
+func lastActiveLabel(c api.Container) string {
+	if c.GPULastActiveAt != "" {
+		return output.Age(c.GPULastActiveAt) + " ago"
+	}
+	if c.GPUUsageTrackedSince != "" {
+		return "never"
+	}
+	return "-"
+}
+
+func dashIfEmpty(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "-"
+	}
+	return value
+}
+
+var renameCmd = &cobra.Command{
+	Use:   "rename [UUID] [NAME]",
+	Short: "Rename a container (no redeploy)",
+	Long: `Change a container's display name. The container keeps running; nothing
+is redeployed. UUID may be a full UUID or a unique prefix. To rename a
+serverless endpoint, use 'gpulab serverless update ENDPOINT --name NAME'.`,
+	Args: cobra.ExactArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		client := requireAuth()
+
+		name := strings.TrimSpace(args[1])
+		if name == "" {
+			return fmt.Errorf("the new name cannot be empty")
+		}
+
+		uuid, err := resolveContainerUUIDWithHint(client, args[0], func(endpoint, replica string) string {
+			return fmt.Sprintf("gpulab serverless update %s --name %q", shortID(endpoint), name)
+		})
+		if err != nil {
+			return err
+		}
+
+		container, err := client.RenameContainer(uuid, name)
+		if err != nil {
+			if api.IsNotFound(err) {
+				return fmt.Errorf("rename failed: this GPULab backend does not support renaming containers yet (%w)", err)
+			}
+			return err
+		}
+
+		if flagJSON {
+			output.PrintJSON(container)
+			return nil
+		}
+		output.PrintSuccess(fmt.Sprintf("Container renamed: %s → %s", uuid[:min(12, len(uuid))], container.ServerName))
 		return nil
 	},
 }
