@@ -85,6 +85,7 @@ var (
 	serverlessReplicasStale    bool
 	serverlessStaleDepth       int
 	serverlessStaleCodePath    string
+	serverlessAuthFlags        endpointAuthFlags
 )
 
 func init() {
@@ -106,6 +107,8 @@ func init() {
 	serverlessCmd.AddCommand(serverlessValidatePolicyCmd)
 	serverlessCmd.AddCommand(serverlessStatusCmd)
 	serverlessCmd.AddCommand(serverlessInvokeCmd)
+	serverlessCmd.AddCommand(serverlessAuthCmd)
+	serverlessAuthFlags.bind(serverlessAuthCmd)
 
 	addServerlessWriteFlags(serverlessCreateCmd, true)
 	addServerlessWriteFlags(serverlessUpdateCmd, false)
@@ -337,6 +340,12 @@ var serverlessCreateCmd = &cobra.Command{
 		fmt.Printf("Name:         %s\n", resp.Data.Name)
 		fmt.Printf("Endpoint key: %s\n", resp.Data.EndpointKey)
 		fmt.Printf("URL:          %s\n", resp.Data.EndpointURL)
+		if authMode := resp.EffectiveAuthMode(); authMode != "" {
+			fmt.Printf("Auth Mode:    %s\n", authMode)
+		}
+		if accessToken := resp.EffectiveAccessToken(); accessToken != "" {
+			fmt.Printf("Token (%s): %s\n", resp.EffectiveAuthHeader(), accessToken)
+		}
 		return nil
 	},
 }
@@ -877,11 +886,15 @@ var serverlessInvokeCmd = &cobra.Command{
 	Args:  cobra.RangeArgs(1, 2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		client := requireAuth()
-		target, err := resolveInvokeURL(client, args)
+		target, err := resolveInvokeTarget(client, args, serverlessInvokeHeader)
 		if err != nil {
 			return err
 		}
-		resp, body, err := invokeServerlessURL(cmd.Context(), target)
+		authHeader, authToken, err := resolveInvokeAuth(client, target, serverlessInvokeHeader)
+		if err != nil {
+			return err
+		}
+		resp, body, err := invokeServerlessURL(cmd.Context(), target.URL, client.BaseURL, authHeader, authToken)
 		if err != nil {
 			return err
 		}
@@ -905,9 +918,62 @@ var serverlessInvokeCmd = &cobra.Command{
 			if requestID == "" {
 				return nil
 			}
-			return waitServerlessRequest(client, requestID, time.Duration(serverlessInvokeTimeout)*time.Second)
+			statusHeaders := statusPollAuthHeaders(authHeader, authToken, serverlessInvokeHeader)
+			return waitServerlessRequest(client, requestID, time.Duration(serverlessInvokeTimeout)*time.Second, statusHeaders)
 		}
 		return nil
+	},
+}
+
+var serverlessAuthCmd = &cobra.Command{
+	Use:   "auth [ENDPOINT]",
+	Short: "View or update endpoint token authentication for a serverless endpoint",
+	Long: `View or update X-GPULab-Token authentication for a serverless endpoint.
+
+Without --mode or --rotate, displays the current auth mode, header, token,
+request auth counts (when available), and a ready-to-copy curl example. Pass
+--mode and/or --rotate to update settings.
+
+Examples:
+  gpulab serverless auth my-endpoint
+  TOKEN=$(gpulab serverless auth my-endpoint --token-only)
+  gpulab serverless auth my-endpoint --mode enforce
+  gpulab serverless auth my-endpoint --rotate --grace 600`,
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		req, isUpdate, err := buildEndpointAuthRequest(cmd, serverlessAuthFlags, flagJSON)
+		if err != nil {
+			return err
+		}
+
+		client := requireAuth()
+		identifier, err := client.ResolveServerlessService(args[0])
+		if err != nil {
+			return err
+		}
+
+		var info *api.EndpointAuthInfo
+		if isUpdate {
+			info, err = client.UpdateServerlessAuth(identifier, req)
+		} else {
+			info, err = client.GetServerlessAuth(identifier)
+		}
+		if err != nil {
+			return err
+		}
+
+		return renderEndpointAuth(
+			os.Stdout,
+			os.Stderr,
+			info,
+			"serverless",
+			identifier,
+			info.EndpointURL,
+			isUpdate,
+			serverlessAuthFlags.grace,
+			serverlessAuthFlags.tokenOnly,
+			flagJSON,
+		)
 	},
 }
 
@@ -1555,6 +1621,9 @@ func printServerlessDetail(detail *api.ServerlessDetail) {
 	fmt.Printf("Status:        %s\n", boolStatus(service.IsEnabled, "active", "paused"))
 	fmt.Printf("Endpoint key:  %s\n", service.EndpointKey)
 	fmt.Printf("URL:           %s\n", service.EndpointURL)
+	if service.AuthMode != "" {
+		fmt.Printf("Auth Mode:     %s\n", service.AuthMode)
+	}
 	fmt.Printf("Template:      %s\n", service.TemplateName)
 	if service.RegionName != "" {
 		fmt.Printf("Region:        %s\n", service.RegionName)
@@ -2064,77 +2133,367 @@ func printServerlessReplicaLogs(client *api.Client, replicas []api.ServerlessRep
 	return nil
 }
 
-func resolveInvokeURL(client *api.Client, args []string) (string, error) {
+type invokeTarget struct {
+	URL       string
+	ServiceID string
+	AuthMode  string
+}
+
+func resolveInvokeTarget(client *api.Client, args []string, userHeaders []string) (invokeTarget, error) {
 	target := args[0]
 	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+		fullURL := target
 		if len(args) == 2 {
-			return strings.TrimRight(target, "/") + "/" + strings.TrimLeft(args[1], "/"), nil
+			fullURL = strings.TrimRight(target, "/") + "/" + strings.TrimLeft(args[1], "/")
 		}
-		return target, nil
+		result := invokeTarget{URL: fullURL}
+		if !hasHeaderCaseInsensitive(userHeaders, api.DefaultEndpointAuthHeader) {
+			if key := serverlessKeyFromURL(fullURL, client.BaseURL); key != "" {
+				// Match strictly on exact EndpointKey (never prefix/name match) to prevent
+				// raw URLs from resolving and sending a different endpoint's token.
+				if services, err := client.ListServerlessServices(); err == nil {
+					for _, svc := range services {
+						if svc.EndpointKey == key {
+							result.ServiceID = svc.UUID
+							result.AuthMode = svc.AuthMode
+							break
+						}
+					}
+				}
+			}
+		}
+		return result, nil
 	}
 
+	var result invokeTarget
 	resolved, err := client.ResolveServerlessService(target)
 	if err == nil {
 		detail, err := client.GetServerlessService(resolved)
 		if err != nil {
-			return "", err
+			return invokeTarget{}, err
 		}
 		target = detail.Data.EndpointURL
+		result.ServiceID = resolved
+		result.AuthMode = detail.Data.AuthMode
 	} else {
 		target = strings.TrimRight(client.BaseURL, "/") + "/serverless/" + strings.TrimLeft(target, "/")
 	}
 	if len(args) == 2 {
 		target = strings.TrimRight(target, "/") + "/" + strings.TrimLeft(args[1], "/")
 	}
-	return target, nil
+	result.URL = target
+	return result, nil
 }
 
-func invokeServerlessURL(ctx context.Context, target string) (*http.Response, []byte, error) {
+func resolveInvokeAuth(client *api.Client, target invokeTarget, userHeaders []string) (string, string, error) {
+	if target.ServiceID == "" {
+		return "", "", nil
+	}
+	if !isGPULabServerlessURL(target.URL, client.BaseURL) {
+		return "", "", nil
+	}
+	if hasHeaderCaseInsensitive(userHeaders, api.DefaultEndpointAuthHeader) {
+		return "", "", nil
+	}
+	info, err := client.GetServerlessAuth(target.ServiceID)
+	if err != nil {
+		if api.IsNotFound(err) {
+			return "", "", nil
+		}
+		if strings.EqualFold(target.AuthMode, "enforce") {
+			return "", "", fmt.Errorf("failed to fetch endpoint access token: %w", err)
+		}
+		return "", "", nil
+	}
+	if info == nil || info.AccessToken == "" {
+		return "", "", nil
+	}
+	headerName := info.HeaderName()
+	if hasHeaderCaseInsensitive(userHeaders, headerName) {
+		return "", "", nil
+	}
+	return headerName, info.AccessToken, nil
+}
+
+type invokeRequestOptions struct {
+	Target         string
+	BaseURL        string
+	Method         string
+	Data           string
+	DataFile       string
+	Headers        []string
+	AutoAuthHeader string
+	AutoAuthToken  string
+	Timeout        time.Duration
+}
+
+func invokeServerlessURL(ctx context.Context, target, baseURL, authHeader, authToken string) (*http.Response, []byte, error) {
+	return invokeServerlessRequest(ctx, invokeRequestOptions{
+		Target:         target,
+		BaseURL:        baseURL,
+		Method:         serverlessInvokeMethod,
+		Data:           serverlessInvokeData,
+		DataFile:       serverlessInvokeDataFile,
+		Headers:        serverlessInvokeHeader,
+		AutoAuthHeader: authHeader,
+		AutoAuthToken:  authToken,
+		Timeout:        time.Duration(serverlessInvokeTimeout) * time.Second,
+	})
+}
+
+func invokeServerlessRequest(ctx context.Context, opts invokeRequestOptions) (*http.Response, []byte, error) {
 	var body io.Reader
-	if serverlessInvokeDataFile != "" {
-		data, err := os.ReadFile(serverlessInvokeDataFile)
+	if opts.DataFile != "" {
+		data, err := os.ReadFile(opts.DataFile)
 		if err != nil {
 			return nil, nil, err
 		}
 		body = bytes.NewReader(data)
-	} else if serverlessInvokeData != "" {
-		body = strings.NewReader(serverlessInvokeData)
+	} else if opts.Data != "" {
+		body = strings.NewReader(opts.Data)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(serverlessInvokeMethod), target, body)
+	method := opts.Method
+	if strings.TrimSpace(method) == "" {
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(ctx, strings.ToUpper(method), opts.Target, body)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, sanitizeSecretErr(err, opts.AutoAuthToken)
 	}
 	req.Header.Set("Accept", "application/json")
-	for _, header := range serverlessInvokeHeader {
+	for _, header := range opts.Headers {
 		name, value, ok := strings.Cut(header, ":")
 		if !ok {
 			return nil, nil, fmt.Errorf("invalid header %q, expected Name: Value", header)
 		}
 		req.Header.Set(strings.TrimSpace(name), strings.TrimSpace(value))
 	}
+	attachedAuthHeader := ""
+	if opts.AutoAuthHeader != "" &&
+		opts.AutoAuthToken != "" &&
+		isGPULabServerlessURL(opts.Target, opts.BaseURL) &&
+		!hasHeaderCaseInsensitive(opts.Headers, opts.AutoAuthHeader) {
+		req.Header.Set(opts.AutoAuthHeader, opts.AutoAuthToken)
+		attachedAuthHeader = opts.AutoAuthHeader
+	}
 	if body != nil && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	client := &http.Client{Timeout: time.Duration(serverlessInvokeTimeout) * time.Second}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 600 * time.Second
+	}
+	origKey := serverlessKeyFromURL(opts.Target, opts.BaseURL)
+	authStripped := false
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if attachedAuthHeader != "" && len(via) > 0 {
+				orig := via[0].URL
+				nextKey := serverlessKeyFromURL(next.URL.String(), opts.BaseURL)
+				if authStripped ||
+					!strings.EqualFold(next.URL.Scheme, orig.Scheme) ||
+					!sameOriginHostPort(next.URL, orig) ||
+					!isGPULabServerlessURL(next.URL.String(), opts.BaseURL) ||
+					origKey == "" ||
+					nextKey != origKey {
+					authStripped = true
+					next.Header.Del(attachedAuthHeader)
+				}
+			}
+			return nil
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, sanitizeSecretErr(err, opts.AutoAuthToken)
 	}
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		resp.Body.Close()
-		return nil, nil, err
+		return nil, nil, sanitizeSecretErr(err, opts.AutoAuthToken)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(data))
 	return resp, data, nil
 }
 
-func waitServerlessRequest(client *api.Client, requestID string, timeout time.Duration) error {
+func hasHeaderCaseInsensitive(headers []string, targetName string) bool {
+	targetName = strings.TrimSpace(targetName)
+	if targetName == "" {
+		return false
+	}
+	for _, h := range headers {
+		name, _, ok := strings.Cut(h, ":")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(name), targetName) {
+			return true
+		}
+	}
+	return false
+}
+
+// isGPULabServerlessURL reports whether rawURL targets a GPULab serverless
+// invocation endpoint rather than an arbitrary third-party or non-serverless URL.
+func isGPULabServerlessURL(rawURL, baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return false
+	}
+	if hasDotDotSegment(u.Path) || hasDotDotSegment(u.RawPath) || strings.Contains(u.Path, "\\") {
+		return false
+	}
+
+	if baseURL != "" {
+		if base, err := url.Parse(strings.TrimSpace(baseURL)); err == nil && base.Scheme != "" && base.Host != "" {
+			if strings.EqualFold(u.Scheme, base.Scheme) && sameOriginHostPort(u, base) {
+				if hasServerlessInvokePath(u.Path, base.Path) {
+					return true
+				}
+			}
+		}
+	}
+
+	if scheme != "https" {
+		return false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.HasSuffix(host, ".serverless.gpulab.ai") {
+		sub := strings.TrimSuffix(host, ".serverless.gpulab.ai")
+		return sub != "" && !strings.Contains(sub, ".")
+	}
+	// Allow only exact trusted GPULab serverless hosts — never wildcard *.gpulab.ai
+	// (which would match untrusted tenant containers on *.proxy.gpulab.ai).
+	if host == "gpulab.ai" || host == "api.gpulab.ai" {
+		return hasServerlessInvokePath(u.Path, "/api") || hasServerlessInvokePath(u.Path, "")
+	}
+	return false
+}
+
+func sameOriginHostPort(a, b *url.URL) bool {
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return normalizedPort(a) == normalizedPort(b)
+}
+
+func normalizedPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func serverlessKeyFromURL(rawURL, baseURL string) string {
+	if !isGPULabServerlessURL(rawURL, baseURL) {
+		return ""
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if strings.HasSuffix(host, ".serverless.gpulab.ai") {
+		sub := strings.TrimSuffix(host, ".serverless.gpulab.ai")
+		if sub != "" && !strings.Contains(sub, ".") {
+			return sub
+		}
+	}
+	const marker = "/serverless/"
+	idx := strings.Index(u.Path, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := u.Path[idx+len(marker):]
+	key, _, _ := strings.Cut(rest, "/")
+	if key == "" || strings.EqualFold(key, "requests") {
+		return ""
+	}
+	return key
+}
+
+func hasDotDotSegment(p string) bool {
+	if p == "" {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func hasServerlessInvokePath(p, prefix string) bool {
+	expectedPrefix := strings.TrimRight(prefix, "/") + "/serverless/"
+	if !strings.HasPrefix(p, expectedPrefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(p, expectedPrefix)
+	key, _, _ := strings.Cut(rest, "/")
+	return key != "" && !strings.EqualFold(key, "requests")
+}
+
+func statusPollAuthHeaders(autoHeader, autoToken string, userHeaders []string) map[string]string {
+	out := map[string]string{}
+	if autoHeader != "" && autoToken != "" {
+		out[autoHeader] = autoToken
+	}
+	for _, h := range userHeaders {
+		name, value, ok := strings.Cut(h, ":")
+		if !ok {
+			continue
+		}
+		trimmedName := strings.TrimSpace(name)
+		trimmedVal := strings.TrimSpace(value)
+		if trimmedVal == "" {
+			continue
+		}
+		if strings.EqualFold(trimmedName, api.DefaultEndpointAuthHeader) || strings.EqualFold(trimmedName, "Authorization") {
+			out[trimmedName] = trimmedVal
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sanitizeSecretErr(err error, secret string) error {
+	if err == nil || secret == "" {
+		return err
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, secret) {
+		return err
+	}
+	return fmt.Errorf("%s", strings.ReplaceAll(msg, secret, "[REDACTED]"))
+}
+
+func waitServerlessRequest(client *api.Client, requestID string, timeout time.Duration, extraHeaders map[string]string) error {
 	deadline := time.Now().Add(timeout)
 	for {
-		status, err := client.GetServerlessRequestStatus(requestID)
+		status, err := client.GetServerlessRequestStatusWithHeaders(requestID, extraHeaders)
 		if err != nil {
 			return err
 		}

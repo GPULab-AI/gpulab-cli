@@ -16,15 +16,18 @@ type ServerlessService struct {
 	// ConfigVersion changes on every settings edit. Send it as If-Match on
 	// PATCH so a concurrent edit is refused instead of overwritten. Older
 	// backends do not send it and do not support PATCH.
-	ConfigVersion string `json:"config_version,omitempty"`
-	EndpointKey   string `json:"endpoint_key"`
-	EndpointURL   string `json:"endpoint_url"`
-	IsEnabled     bool   `json:"is_enabled"`
-	TemplateID    int    `json:"template_id"`
-	TemplateUUID  string `json:"template_uuid"`
-	TemplateName  string `json:"template_name"`
-	GPUTypeID     int    `json:"gpu_type_id"`
-	GPUTypeName   string `json:"gpu_type_name"`
+	ConfigVersion  string `json:"config_version,omitempty"`
+	EndpointKey    string `json:"endpoint_key"`
+	EndpointURL    string `json:"endpoint_url"`
+	AuthMode       string `json:"auth_mode,omitempty"`
+	HasAccessToken bool   `json:"has_access_token"`
+	AccessToken    string `json:"access_token,omitempty"`
+	IsEnabled      bool   `json:"is_enabled"`
+	TemplateID     int    `json:"template_id"`
+	TemplateUUID   string `json:"template_uuid"`
+	TemplateName   string `json:"template_name"`
+	GPUTypeID      int    `json:"gpu_type_id"`
+	GPUTypeName    string `json:"gpu_type_name"`
 	// GPUTypes is the ordered list (preferred first). Older backends do not
 	// send it; use ServiceGPUTypeIDs() to read the list either way.
 	GPUTypes                   []ServerlessServiceGPUType `json:"gpu_types,omitempty"`
@@ -287,10 +290,42 @@ type ServerlessServiceRequest struct {
 }
 
 type ServerlessWriteResponse struct {
-	Status   string            `json:"status"`
-	Message  string            `json:"message"`
-	Data     ServerlessService `json:"data"`
-	Warnings []string          `json:"warnings,omitempty"`
+	Status      string            `json:"status"`
+	Message     string            `json:"message"`
+	Data        ServerlessService `json:"data"`
+	AccessToken string            `json:"access_token,omitempty"`
+	AuthMode    string            `json:"auth_mode,omitempty"`
+	AuthHeader  string            `json:"auth_header,omitempty"`
+	Warnings    []string          `json:"warnings,omitempty"`
+}
+
+func (r *ServerlessWriteResponse) EffectiveAccessToken() string {
+	if r == nil {
+		return ""
+	}
+	if t := strings.TrimSpace(r.AccessToken); t != "" {
+		return t
+	}
+	return strings.TrimSpace(r.Data.AccessToken)
+}
+
+func (r *ServerlessWriteResponse) EffectiveAuthMode() string {
+	if r == nil {
+		return ""
+	}
+	if m := strings.TrimSpace(r.AuthMode); m != "" {
+		return m
+	}
+	return strings.TrimSpace(r.Data.AuthMode)
+}
+
+func (r *ServerlessWriteResponse) EffectiveAuthHeader() string {
+	if r != nil {
+		if h := strings.TrimSpace(r.AuthHeader); h != "" {
+			return h
+		}
+	}
+	return DefaultEndpointAuthHeader
 }
 
 type ServerlessPolicyValidationRequest struct {
@@ -510,7 +545,11 @@ func (c *Client) ValidateServerlessPolicy(req *ServerlessPolicyValidationRequest
 }
 
 func (c *Client) GetServerlessRequestStatus(uuid string) (*ServerlessStatusResponse, error) {
-	data, err := c.Get("/serverless/requests/" + url.PathEscape(uuid))
+	return c.GetServerlessRequestStatusWithHeaders(uuid, nil)
+}
+
+func (c *Client) GetServerlessRequestStatusWithHeaders(uuid string, extraHeaders map[string]string) (*ServerlessStatusResponse, error) {
+	data, err := c.doWithHeaders("GET", "/serverless/requests/"+url.PathEscape(uuid), nil, extraHeaders)
 	if err != nil {
 		return nil, err
 	}

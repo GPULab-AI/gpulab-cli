@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"github.com/GPULab-AI/gpulab-cli/internal/output"
 )
@@ -17,6 +18,7 @@ type Container struct {
 	Memory               *int        `json:"memory"`
 	AllocatedCPUCores    *int        `json:"allocated_cpu_cores"`
 	PublicURLs           *string     `json:"public_urls"`
+	InternalURLs         *string     `json:"internal_urls,omitempty"`
 	OpenedPorts          *string     `json:"opened_ports"`
 	EnvironmentVariables interface{} `json:"environment_variables"`
 	VolumeMountPath      *string     `json:"volume_mount_path"`
@@ -34,6 +36,8 @@ type Container struct {
 	GPULastActiveAt      string      `json:"gpu_last_active_at,omitempty"`
 	GPUUsageTrackedSince string      `json:"gpu_usage_tracked_since,omitempty"`
 	GPULastSampledAt     string      `json:"gpu_last_sampled_at,omitempty"`
+	AuthMode             string      `json:"auth_mode,omitempty"`
+	HasAccessToken       bool        `json:"has_access_token"`
 }
 
 // TemplateName returns the template name from a list or detail payload.
@@ -124,6 +128,22 @@ type CreateContainerResponse struct {
 	ServerName   string `json:"server_name"`
 	ServerType   string `json:"server_type"`
 	ServerStatus string `json:"server_status"`
+	AccessToken  string `json:"access_token,omitempty"`
+	AuthMode     string `json:"auth_mode,omitempty"`
+	AuthHeader   string `json:"auth_header,omitempty"`
+	Header       string `json:"header,omitempty"`
+}
+
+func (r *CreateContainerResponse) AuthHeaderName() string {
+	if r != nil {
+		if h := strings.TrimSpace(r.AuthHeader); h != "" {
+			return h
+		}
+		if h := strings.TrimSpace(r.Header); h != "" {
+			return h
+		}
+	}
+	return DefaultEndpointAuthHeader
 }
 
 type ContainerStats struct {
