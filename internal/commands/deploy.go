@@ -164,6 +164,8 @@ Examples:
 			return nil
 		}
 
+		headerName := resp.AuthHeaderName()
+
 		if !flagJSON {
 			output.PrintSuccess(fmt.Sprintf("Container deploying: %s", resp.ContainerID))
 			if containerCommand != "" {
@@ -171,6 +173,12 @@ Examples:
 			}
 			if envVars != nil {
 				fmt.Fprintf(os.Stderr, "  Env vars: %d\n", len(envVars))
+			}
+			if resp.AuthMode != "" {
+				fmt.Fprintf(os.Stderr, "  Auth Mode: %s\n", resp.AuthMode)
+			}
+			if resp.AccessToken != "" {
+				fmt.Fprintf(os.Stderr, "  Token (%s): %s\n", headerName, resp.AccessToken)
 			}
 		}
 
@@ -190,15 +198,22 @@ Examples:
 
 				status := strings.ToLower(container.Status)
 				if status == "running" || status == "healthy" {
+					authMode := firstNonEmpty(container.AuthMode, resp.AuthMode)
 					if !flagJSON {
 						s.Stop()
 						output.PrintSuccess(fmt.Sprintf("Container is running: %s", resp.ContainerID))
+						if container.PublicURLs != nil && strings.TrimSpace(*container.PublicURLs) != "" {
+							fmt.Fprintf(os.Stderr, "  Public URLs:       %s\n", strings.TrimSpace(*container.PublicURLs))
+						}
+						if container.InternalURLs != nil && strings.TrimSpace(*container.InternalURLs) != "" {
+							fmt.Fprintf(os.Stderr, "  Internal LAN URLs: %s\n", strings.TrimSpace(*container.InternalURLs))
+						}
+						if authMode != "" {
+							fmt.Fprintf(os.Stderr, "  Auth Mode:         %s\n", authMode)
+						}
 					}
 					if flagJSON {
-						output.PrintJSON(map[string]string{
-							"status":       "running",
-							"container_id": resp.ContainerID,
-						})
+						output.PrintJSON(buildDeployWaitJSON(resp, container))
 					}
 					return nil
 				}
@@ -214,6 +229,33 @@ Examples:
 
 		return nil
 	},
+}
+
+func buildDeployWaitJSON(resp *api.CreateContainerResponse, container *api.ContainerDetail) map[string]interface{} {
+	payload := map[string]interface{}{
+		"status":       "running",
+		"container_id": resp.ContainerID,
+	}
+	if container != nil {
+		if container.PublicURLs != nil && strings.TrimSpace(*container.PublicURLs) != "" {
+			payload["public_urls"] = strings.TrimSpace(*container.PublicURLs)
+		}
+		if container.InternalURLs != nil && strings.TrimSpace(*container.InternalURLs) != "" {
+			payload["internal_urls"] = strings.TrimSpace(*container.InternalURLs)
+		}
+	}
+	var containerAuthMode string
+	if container != nil {
+		containerAuthMode = container.AuthMode
+	}
+	if authMode := firstNonEmpty(containerAuthMode, resp.AuthMode); authMode != "" {
+		payload["auth_mode"] = authMode
+	}
+	if resp.AccessToken != "" {
+		payload["access_token"] = resp.AccessToken
+		payload["auth_header"] = resp.AuthHeaderName()
+	}
+	return payload
 }
 
 // mergePorts combines --ports "8080,3000" and -p 8080 -p 3000 into a single

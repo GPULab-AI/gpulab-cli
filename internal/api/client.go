@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -76,7 +78,7 @@ func (c *Client) doWithHeaders(method, path string, body interface{}, headers ma
 		fmt.Fprintf(os.Stderr, "[DEBUG] %s %s\n", method, url)
 		if body != nil {
 			jsonData, _ := json.MarshalIndent(body, "", "  ")
-			fmt.Fprintf(os.Stderr, "[DEBUG] Request body: %s\n", string(jsonData))
+			fmt.Fprintf(os.Stderr, "[DEBUG] Request body: %s\n", redactDebugJSON(jsonData))
 		}
 	}
 
@@ -92,7 +94,7 @@ func (c *Client) doWithHeaders(method, path string, body interface{}, headers ma
 	}
 
 	if c.Debug {
-		fmt.Fprintf(os.Stderr, "[DEBUG] Response %d: %s\n", resp.StatusCode, string(respBody))
+		fmt.Fprintf(os.Stderr, "[DEBUG] Response %d: %s\n", resp.StatusCode, redactDebugJSON(respBody))
 	}
 
 	if resp.StatusCode >= 400 {
@@ -247,4 +249,83 @@ func (c *Client) WithTimeout(d time.Duration) *Client {
 		},
 		Debug: c.Debug,
 	}
+}
+
+var debugSecretKVRegex = regexp.MustCompile(`(?i)("?(?:access_token|previous_access_token|password|registry_password|api[_-]?key|x-gpulab-token|x-gpulab-internal-token|authorization|client_secret|private_key|secret)"?\s*[:=]\s*")([^"]+)(")`)
+
+// redactDebugJSON masks secret fields (such as access_token, passwords, and auth
+// headers) before printing payloads to --debug stderr logs. Falls back to regex
+// redaction on truncated or non-JSON payloads.
+func redactDebugJSON(raw []byte) string {
+	var parsed interface{}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return debugSecretKVRegex.ReplaceAllString(string(raw), `${1}[REDACTED]${3}`)
+	}
+	if !redactDebugValue(parsed) {
+		return string(raw)
+	}
+	out, err := json.Marshal(parsed)
+	if err != nil {
+		return debugSecretKVRegex.ReplaceAllString(string(raw), `${1}[REDACTED]${3}`)
+	}
+	return string(out)
+}
+
+func isSensitiveDebugKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "access_token",
+		"previous_access_token",
+		"password",
+		"registry_password",
+		"api_key",
+		"api-key",
+		"x-api-key",
+		"x-gpulab-token",
+		"x-gpulab-internal-token",
+		"authorization",
+		"token",
+		"secret",
+		"client_secret",
+		"private_key":
+		return true
+	default:
+		return false
+	}
+}
+
+func redactDebugValue(v interface{}) bool {
+	redacted := false
+	switch node := v.(type) {
+	case map[string]interface{}:
+		for k, val := range node {
+			if isSensitiveDebugKey(k) {
+				switch typed := val.(type) {
+				case string:
+					if typed != "" {
+						node[k] = "[REDACTED]"
+						redacted = true
+					}
+					continue
+				case []interface{}:
+					for i, item := range typed {
+						if s, ok := item.(string); ok && s != "" {
+							typed[i] = "[REDACTED]"
+							redacted = true
+						}
+					}
+					continue
+				}
+			}
+			if redactDebugValue(val) {
+				redacted = true
+			}
+		}
+	case []interface{}:
+		for _, elem := range node {
+			if redactDebugValue(elem) {
+				redacted = true
+			}
+		}
+	}
+	return redacted
 }

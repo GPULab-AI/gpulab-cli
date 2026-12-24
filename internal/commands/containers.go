@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -25,9 +26,18 @@ func init() {
 
 	rmCmd.Flags().BoolVar(&forceDelete, "force", false, "Skip confirmation")
 	rootCmd.AddCommand(rmCmd)
+
+	containerAuthFlags.bind(containersAuthCmd)
+	containersCmd.Flags().StringVar(&lsStatus, "status", "", "Only these statuses (comma-separated), e.g. running,healthy")
+	containersCmd.Flags().StringVar(&lsTemplate, "template", "", "Only containers from this template (id, UUID, or exact name)")
+	containersCmd.Flags().StringVar(&lsOwner, "owner", "", "Only containers created by this user (me, email, or user id)")
+	containersCmd.Flags().StringVar(&lsIdle, "idle", "", "Only containers whose GPUs were idle for this long (e.g. 7d, 24h)")
+	rootCmd.AddCommand(containersCmd)
+	containersCmd.AddCommand(containersAuthCmd)
 }
 
 var forceDelete bool
+var containerAuthFlags endpointAuthFlags
 
 var (
 	lsStatus   string
@@ -249,33 +259,39 @@ var inspectCmd = &cobra.Command{
 			return nil
 		}
 
-		fmt.Printf("UUID:        %s\n", container.UUID)
-		fmt.Printf("Name:        %s\n", container.ServerName)
-		fmt.Printf("Status:      %s\n", output.StatusColor(container.Status))
-		fmt.Printf("Type:        %s\n", container.Type)
+		fmt.Printf("UUID:          %s\n", container.UUID)
+		fmt.Printf("Name:          %s\n", container.ServerName)
+		fmt.Printf("Status:        %s\n", output.StatusColor(container.Status))
+		fmt.Printf("Type:          %s\n", container.Type)
 		if container.Memory != nil {
-			fmt.Printf("Memory:      %d GB\n", *container.Memory)
+			fmt.Printf("Memory:        %d GB\n", *container.Memory)
 		}
 		if container.AllocatedCPUCores != nil {
-			fmt.Printf("CPU Cores:   %d\n", *container.AllocatedCPUCores)
+			fmt.Printf("CPU Cores:     %d\n", *container.AllocatedCPUCores)
 		}
 		if container.OpenedPorts != nil && *container.OpenedPorts != "" {
-			fmt.Printf("Ports:       %s\n", *container.OpenedPorts)
+			fmt.Printf("Ports:         %s\n", *container.OpenedPorts)
 		}
 		if container.VolumeMountPath != nil && *container.VolumeMountPath != "" {
-			fmt.Printf("Volume:      %s\n", *container.VolumeMountPath)
+			fmt.Printf("Volume:        %s\n", *container.VolumeMountPath)
 		}
 		if container.Command != nil && *container.Command != "" {
-			fmt.Printf("Command:     %s\n", *container.Command)
+			fmt.Printf("Command:       %s\n", *container.Command)
 		}
-		if container.PublicURLs != nil && *container.PublicURLs != "" {
-			fmt.Printf("URLs:        %s\n", *container.PublicURLs)
+		if container.PublicURLs != nil && strings.TrimSpace(*container.PublicURLs) != "" {
+			fmt.Printf("Public URLs:   %s\n", strings.TrimSpace(*container.PublicURLs))
+		}
+		if container.InternalURLs != nil && strings.TrimSpace(*container.InternalURLs) != "" {
+			fmt.Printf("Internal URLs: %s\n", strings.TrimSpace(*container.InternalURLs))
+		}
+		if container.AuthMode != "" {
+			fmt.Printf("Auth Mode:     %s\n", container.AuthMode)
 		}
 
 		if container.WebTerminal != nil {
 			if wt, ok := container.WebTerminal.(map[string]interface{}); ok {
 				if url, ok := wt["terminal_url"].(string); ok {
-					fmt.Printf("Terminal:    %s\n", url)
+					fmt.Printf("Terminal:      %s\n", url)
 				}
 			}
 		}
@@ -400,5 +416,74 @@ var rmCmd = &cobra.Command{
 			output.PrintSuccess(fmt.Sprintf("Container deleted: %s", uuid[:12]))
 		}
 		return nil
+	},
+}
+
+var containersCmd = &cobra.Command{
+	Use:     "containers",
+	Aliases: []string{"container"},
+	Short:   "Manage GPU containers",
+	Long: `Manage GPU containers and their endpoint authentication settings.
+
+Running 'gpulab containers' with no subcommand lists all containers (same as 'gpulab ls').`,
+	Args: cobra.NoArgs,
+	RunE: lsCmd.RunE,
+}
+
+var containersAuthCmd = &cobra.Command{
+	Use:   "auth [UUID]",
+	Short: "View or update endpoint token authentication for a container",
+	Long: `View or update X-GPULab-Token authentication for a container's public endpoints.
+
+Without --mode or --rotate, displays the current auth mode, header, token, and
+a ready-to-copy curl example. Pass --mode and/or --rotate to update settings.
+
+Examples:
+  gpulab containers auth abc12345
+  TOKEN=$(gpulab containers auth abc12345 --token-only)
+  gpulab containers auth abc12345 --mode enforce
+  gpulab containers auth abc12345 --rotate --grace 600`,
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		req, isUpdate, err := buildEndpointAuthRequest(cmd, containerAuthFlags, flagJSON)
+		if err != nil {
+			return err
+		}
+
+		client := requireAuth()
+		uuid, err := resolveContainerUUIDWithHint(client, args[0], func(endpoint, replica string) string {
+			return "gpulab serverless auth " + shortID(endpoint)
+		})
+		if err != nil {
+			return err
+		}
+
+		var info *api.EndpointAuthInfo
+		if isUpdate {
+			info, err = client.UpdateContainerAuth(uuid, req)
+		} else {
+			info, err = client.GetContainerAuth(uuid)
+		}
+		if err != nil {
+			return err
+		}
+
+		exampleURL := ""
+		if !flagJSON && !containerAuthFlags.tokenOnly && info.AccessToken != "" {
+			exampleURL = firstContainerPublicURL(client, uuid)
+		}
+
+		return renderEndpointAuth(
+			os.Stdout,
+			os.Stderr,
+			info,
+			"container",
+			uuid,
+			exampleURL,
+			isUpdate,
+			containerAuthFlags.grace,
+			containerAuthFlags.tokenOnly,
+			flagJSON,
+		)
 	},
 }
